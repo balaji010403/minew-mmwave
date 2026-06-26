@@ -1,72 +1,316 @@
+import argparse
 import json
+import os
 import time
+from statistics import mean
+
 import paho.mqtt.client as mqtt
 
 # --- CONFIGURATION PARAMETERS ---
 MQTT_BROKER = "localhost"
 MQTT_PORT = 1883
 MQTT_TOPIC = "/MSR01/ac233fc1fa12/radar"
+MQTT_BROKERS = ["localhost", "127.0.0.1"]
+MQTT_TOPICS = [
+    "/MSR01/ac233fc1fa12/radar",
+    "/MSR01/ac233fc1fa12/radar/coord",
+    "MSR01/ac233fc1fa12/radar",
+    "radar",
+]
+CALIBRATION_FILE = "calibration.json"
 
-# --- MQTT HANDLER CALLBACKS ---
-def on_connect(client, userdata, flags, rc, properties=None):
-    """Callback triggered upon establishing a connection to the broker."""
-    # In Paho v2, rc is an integer or ReasonCode object. 0 means success.
-    if str(rc) == "0" or rc == 0:
-        print(f"[SUCCESS] Connected cleanly to broker: {MQTT_BROKER}")
-        client.subscribe(MQTT_TOPIC)
-        print(f"[INFO] Subscribed and listening to: {MQTT_TOPIC}\n")
-    else:
-        print(f"[ERROR] Connection failed with return code: {rc}")
+# Fixed hardware height installation parameter (from floor to your sensor lens)
+SENSOR_HEIGHT_FROM_FLOOR = 2.0  # meters
 
-def on_message(client, userdata, msg):
-    """Callback triggered whenever a new radar payload is published."""
+# Default thresholds for simple rule-based posture and fall detection
+STANDING_HEIGHT_MIN = 2.2
+SITTING_HEIGHT_MIN = 1.4
+LYING_HEIGHT_MAX = 1.4
+FALL_DROP_THRESHOLD = 0.7
+FALL_LOW_HEIGHT_MAX = 1.4
+FALL_CONFIRM_FRAMES = 2
+
+# Memory dictionary to track the selected target across frames
+# Structure: {"z": last_z, "posture": posture, "fall_counter": count}
+state_history = {}
+
+
+def load_calibration(path=CALIBRATION_FILE):
+    """Load saved calibration thresholds if present."""
+    if not os.path.exists(path):
+        return None
     try:
-        payload_str = msg.payload.decode("utf-8")
-        data = json.loads(payload_str)
-        
-        timestamp = data.get("timestamp")
-        mac = data.get("mac")
-        radar_block = data.get("radar", {})
-        payload_type = radar_block.get("type")
-        
-        print(f"--- New Frame Captured [{timestamp}] from MAC: {mac} ---")
-        
-        if payload_type == "coord":
-            target_count = radar_block.get("num", "0")
-            coords = radar_block.get("coord", {})
-            print(f"Active Targets Tracked: {target_count}")
-            
-            for target_id, coord_str in coords.items():
-                # Clean and parse the coordinate string "(Xm, Ym, Zm)"
-                clean_str = coord_str.replace("(", "").replace(")", "").replace("m", "")
-                x_str, y_str, z_str = clean_str.split(",")
-                
-                x, y, z = float(x_str), float(y_str), float(z_str)
-                
-                print(f"  -> {target_id.upper()}: X={x:+.2f}m (Lat) | Y={y:.2f}m (Depth) | Z={z:.2f}m (Height)")
-        else:
-            print(f"Received alternate data packet type: {payload_type}")
-            
-        print("-" * 60 + "\n")
+        with open(path, "r", encoding="utf-8") as handle:
+            return json.load(handle)
+    except Exception:
+        return None
 
-    except Exception as e:
-        print(f"[EXCEPTION] Failed to parse message packet: {e}")
 
-# --- MAIN ENGINE INITIALIZATION ---
-def main():
-    # CRITICAL PAHO V2 UPDATE: CallbackAPIVersion must be declared
+def save_calibration(thresholds, path=CALIBRATION_FILE):
+    """Save calibration thresholds to disk."""
+    with open(path, "w", encoding="utf-8") as handle:
+        json.dump(thresholds, handle, indent=2)
+
+
+def build_thresholds_from_samples(samples):
+    """Build posture thresholds from sample z-values."""
+    thresholds = {}
+    for posture, values in samples.items():
+        if values:
+            thresholds[posture] = round(mean(values), 2)
+    return thresholds
+
+
+def classify_posture_with_thresholds(z_value, thresholds):
+    """Classify posture from target height using calibration thresholds."""
+    standing = thresholds.get("standing", STANDING_HEIGHT_MIN)
+    sitting = thresholds.get("sitting", SITTING_HEIGHT_MIN)
+    lying = thresholds.get("lying", LYING_HEIGHT_MAX)
+
+    if z_value >= standing:
+        return "standing"
+    if z_value >= sitting and z_value < standing:
+        return "sitting"
+    return "lying"
+
+
+def classify_posture(z_value, thresholds=None):
+    """Classify posture from target height using calibration thresholds or defaults."""
+    if thresholds:
+        return classify_posture_with_thresholds(z_value, thresholds)
+
+    if z_value >= STANDING_HEIGHT_MIN:
+        return "standing"
+    if z_value >= SITTING_HEIGHT_MIN and z_value < STANDING_HEIGHT_MIN:
+        return "sitting"
+    return "lying"
+
+
+def parse_coord_string(coord_str):
+    """Convert a coordinate string like '(2.4m,1.5m,2.7m)' into a dict with x, y, z."""
+    cleaned = coord_str.replace("(", "").replace(")", "").replace("m", "")
+    x, y, z = map(float, cleaned.split(","))
+    return {"x": x, "y": y, "z": z}
+
+
+def extract_primary_target(payload):
+    """Select the most relevant single target for the first-person detector."""
+    radar_block = payload.get("radar", {})
+    coords = radar_block.get("coord", {})
+
+    if not coords:
+        return None
+
+    parsed_targets = []
+    for target_id, coord_str in coords.items():
+        try:
+            parsed = parse_coord_string(coord_str)
+            parsed["id"] = target_id
+            parsed_targets.append(parsed)
+        except Exception:
+            continue
+
+    if not parsed_targets:
+        return None
+
+    # Choose the target with the highest z-value as the main person target.
+    return max(parsed_targets, key=lambda item: item["z"])
+
+
+def collect_samples_for_posture(posture_name, duration=4.0):
+    """Collect a short set of Z samples from the MQTT topic for calibration."""
+    collected_samples = []
+
+    def on_connect(client, userdata, flags, rc, properties=None):
+        client.subscribe(MQTT_TOPIC)
+
+    def on_message(client, userdata, msg):
+        try:
+            payload_str = msg.payload.decode("utf-8")
+            data = json.loads(payload_str)
+            primary_target = extract_primary_target(data)
+            if primary_target is not None:
+                collected_samples.append(primary_target["z"])
+        except Exception:
+            pass
+
     client = mqtt.Client(callback_api_version=mqtt.CallbackAPIVersion.VERSION2)
     client.on_connect = on_connect
     client.on_message = on_message
 
-    print("[STARTING] Launching live 60GHz mmWave Python listener pipeline...")
     try:
         client.connect(MQTT_BROKER, MQTT_PORT, 60)
     except Exception as e:
-        print(f"[FATAL] Could not reach Mosquitto broker: {e}")
+        print(f"[FATAL] Local broker unreachable: {e}")
+        return []
+
+    client.loop_start()
+    time.sleep(duration)
+    client.loop_stop()
+    client.disconnect()
+
+    print(f"[CALIBRATION] Collected {len(collected_samples)} samples for {posture_name}")
+    return collected_samples
+
+
+def detect_fall(previous_target, current_target):
+    """Detect a fall when the target drops sharply and stays low."""
+    if not previous_target or not current_target:
+        return False
+
+    previous_z = previous_target.get("z", 0.0)
+    current_z = current_target.get("z", 0.0)
+    drop = previous_z - current_z
+
+    if drop >= FALL_DROP_THRESHOLD and current_z <= FALL_LOW_HEIGHT_MAX:
+        return True
+    return False
+
+
+def update_state(current_target, thresholds=None):
+    """Track the current target state and return posture/fall report."""
+    global state_history
+
+    if current_target is None:
+        return None
+
+    posture = classify_posture(current_target["z"], thresholds=thresholds)
+    previous = state_history.get("current")
+
+    fall_detected = False
+    if previous is not None and detect_fall(previous, current_target):
+        fall_detected = True
+        state_history["fall_counter"] = state_history.get("fall_counter", 0) + 1
+    else:
+        state_history["fall_counter"] = 0
+
+    state_history["current"] = current_target
+    state_history["posture"] = posture
+    state_history["fall_detected"] = fall_detected
+
+    return {
+        "posture": posture,
+        "z": current_target["z"],
+        "fall_detected": fall_detected,
+    }
+
+
+def subscribe_to_topics(client):
+    """Subscribe to the main topic and a few common variants for compatibility."""
+    for topic in MQTT_TOPICS:
+        client.subscribe(topic)
+    client.subscribe("#")
+    print(f"[INFO] Listening to stream: {MQTT_TOPIC}")
+    print("[INFO] Also listening for common MQTT topic variants for debugging")
+
+
+def on_connect(client, userdata, flags, rc, properties=None):
+    """Callback triggered upon establishing a connection to the broker."""
+    if str(rc) == "0" or rc == 0:
+        print("[SUCCESS] Posture & Fall Detection Engine Active.")
+        print(f"[INFO] Monitoring baseline height from floor: {SENSOR_HEIGHT_FROM_FLOOR}m")
+        subscribe_to_topics(client)
+        print("=" * 50)
+    else:
+        print(f"[ERROR] Connection failed with return code: {rc}")
+
+
+def on_message(client, userdata, msg, thresholds=None):
+    print(f"\n[MQTT] Topic: {msg.topic}")
+    try:
+        payload_str = msg.payload.decode("utf-8")
+        print(f"[MQTT] Payload: {payload_str}")
+        data = json.loads(payload_str)
+        primary_target = extract_primary_target(data)
+
+        if primary_target is None:
+            print("[FRAME] No target detected")
+            return
+
+        state = update_state(primary_target, thresholds=thresholds)
+        if state is None:
+            return
+
+        posture = state["posture"]
+        z_value = state["z"]
+        fall_detected = state["fall_detected"]
+
+        print(f"\n[FRAME] Primary Target: {primary_target['id'].upper()}")
+        print(f"  -> X={primary_target['x']:+.2f}m | Y={primary_target['y']:+.2f}m | Z={z_value:.2f}m")
+        print(f"  -> Posture: {posture}")
+        if thresholds:
+            print(f"  -> Thresholds: standing >= {thresholds.get('standing', STANDING_HEIGHT_MIN):.2f}m, sitting >= {thresholds.get('sitting', SITTING_HEIGHT_MIN):.2f}m")
+        else:
+            print(f"  -> Thresholds: standing >= {STANDING_HEIGHT_MIN:.1f}m, sitting >= {SITTING_HEIGHT_MIN:.1f}m")
+        if fall_detected:
+            print("  -> ALERT: fall detected")
+
+    except Exception as e:
+        print(f"Diagnostic error: {e}")
+
+
+def connect_to_broker(client):
+    """Try the common local broker addresses until one works."""
+    for broker in MQTT_BROKERS:
+        try:
+            client.connect(broker, MQTT_PORT, 60)
+            print(f"[INFO] Connected to MQTT broker at {broker}:{MQTT_PORT}")
+            return broker
+        except Exception as exc:
+            print(f"[INFO] Failed to connect to {broker}:{MQTT_PORT}: {exc}")
+    return None
+
+
+def run_detection_client(thresholds=None):
+    client = mqtt.Client(callback_api_version=mqtt.CallbackAPIVersion.VERSION2)
+    client.on_connect = on_connect
+    client.on_message = lambda client, userdata, msg: on_message(client, userdata, msg, thresholds=thresholds)
+
+    broker = connect_to_broker(client)
+    if broker is None:
+        print("[FATAL] Local broker unreachable on all tested addresses")
         return
 
     client.loop_forever()
+
+
+def run_calibration(mode="calibrate"):
+    if mode == "calibrate":
+        print("[CALIBRATION] Please stand still for a few seconds, then sit, then lie down.")
+        print("[CALIBRATION] The script will collect a short sample for each posture automatically.")
+
+        samples = {"standing": [], "sitting": [], "lying": []}
+        for posture in ["standing", "sitting", "lying"]:
+            print(f"\n[CALIBRATION] Please move to {posture} posture.")
+            input(f"Press Enter when you are ready to capture {posture} samples... ")
+            posture_samples = collect_samples_for_posture(posture, duration=4.0)
+            if posture_samples:
+                samples[posture] = posture_samples
+            else:
+                print(f"[CALIBRATION] No samples captured for {posture}; skipping.")
+
+        thresholds = build_thresholds_from_samples(samples)
+        save_calibration(thresholds)
+        print("[CALIBRATION] Saving calibration values...")
+        print(f"[CALIBRATION] Saved thresholds: {thresholds}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description="mmWave posture and fall detector")
+    parser.add_argument("mode", nargs="?", default="detect", choices=["detect", "calibrate"], help="Run calibration or detection")
+    args = parser.parse_args()
+
+    if args.mode == "calibrate":
+        run_calibration(mode="calibrate")
+        return
+
+    thresholds = load_calibration()
+    if thresholds:
+        print(f"[INFO] Loaded calibration: {thresholds}")
+    else:
+        print("[INFO] No calibration file found; using default thresholds")
+    run_detection_client(thresholds=thresholds)
+
 
 if __name__ == "__main__":
     main()
