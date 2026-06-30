@@ -7,10 +7,16 @@ from statistics import mean
 import paho.mqtt.client as mqtt
 
 # --- CONFIGURATION PARAMETERS ---
-MQTT_BROKER = "localhost"
+
+def get_broker_settings():
+    """Return the MQTT broker host, defaulting to localhost for local VS Code use."""
+    configured_broker = os.getenv("MQTT_BROKER", "").strip() or "localhost"
+    return configured_broker, [configured_broker, "127.0.0.1", "localhost"]
+
+
+MQTT_BROKER, MQTT_BROKERS = get_broker_settings()
 MQTT_PORT = 1883
 MQTT_TOPIC = "/MSR01/ac233fc1fa12/radar"
-MQTT_BROKERS = ["localhost", "127.0.0.1"]
 MQTT_TOPICS = [
     "/MSR01/ac233fc1fa12/radar",
     "/MSR01/ac233fc1fa12/radar/coord",
@@ -29,6 +35,10 @@ LYING_HEIGHT_MAX = 1.4
 FALL_DROP_THRESHOLD = 0.7
 FALL_LOW_HEIGHT_MAX = 1.4
 FALL_CONFIRM_FRAMES = 2
+
+# Human-body height band used to keep the detector focused on a single person target.
+MIN_PERSON_Z = 1.0
+MAX_PERSON_Z = 3.5
 
 # Memory dictionary to track the selected target across frames
 # Structure: {"z": last_z, "posture": posture, "fall_counter": count}
@@ -113,7 +123,14 @@ def extract_primary_target(payload):
     if not parsed_targets:
         return None
 
-    # Choose the target with the highest z-value as the main person target.
+    # Keep only points that are plausible for a human target in the scene.
+    human_targets = [
+        target for target in parsed_targets if MIN_PERSON_Z <= target.get("z", 0.0) <= MAX_PERSON_Z
+    ]
+    if human_targets:
+        parsed_targets = human_targets
+
+    # Choose the target with the highest z-value from the filtered set.
     return max(parsed_targets, key=lambda item: item["z"])
 
 

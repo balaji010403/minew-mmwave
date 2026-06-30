@@ -28,6 +28,24 @@ class MmWaveDetectionTests(unittest.TestCase):
 
         self.assertTrue(mmwave.detect_fall(previous, current))
 
+    def test_extract_primary_target_uses_single_person_like_height(self):
+        payload = {
+            "radar": {
+                "type": "coord",
+                "num": "5",
+                "coord": {
+                    "no.1": "(-0.6m,0.2m,0.2m)",
+                    "no.2": "(-0.4m,0.1m,2.4m)",
+                    "no.3": "(0.5m,0.3m,4.8m)",
+                },
+            }
+        }
+
+        target = mmwave.extract_primary_target(payload)
+
+        self.assertEqual(target["id"], "no.2")
+        self.assertEqual(target["z"], 2.4)
+
     def test_build_thresholds_from_samples(self):
         samples = {
             "standing": [2.5, 2.6, 2.7],
@@ -40,6 +58,12 @@ class MmWaveDetectionTests(unittest.TestCase):
         self.assertEqual(thresholds["standing"], 2.6)
         self.assertEqual(thresholds["sitting"], 1.7)
         self.assertEqual(thresholds["lying"], 1.2)
+
+    def test_default_broker_settings_use_localhost(self):
+        broker, brokers = mmwave.get_broker_settings()
+
+        self.assertEqual(broker, "localhost")
+        self.assertIn("localhost", brokers)
 
     def test_classify_posture_with_calibration(self):
         thresholds = {"standing": 2.2, "sitting": 1.5, "lying": 1.2}
