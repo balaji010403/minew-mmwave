@@ -25,6 +25,9 @@ MQTT_TOPICS = [
 ]
 CALIBRATION_FILE = "calibration.json"
 
+# File to persist received MQTT messages (one JSON object per line)
+LOG_FILE = "mqtt_messages.jsonl"
+
 # Fixed hardware height installation parameter (from floor to your sensor lens)
 SENSOR_HEIGHT_FROM_FLOOR = 2.0  # meters
 
@@ -237,6 +240,11 @@ def on_message(client, userdata, msg, thresholds=None):
     try:
         payload_str = msg.payload.decode("utf-8")
         print(f"[MQTT] Payload: {payload_str}")
+        # Persist incoming messages for later inspection or tooling
+        try:
+            log_mqtt_message(msg.topic, payload_str)
+        except Exception:
+            pass
         data = json.loads(payload_str)
         primary_target = extract_primary_target(data)
 
@@ -264,6 +272,42 @@ def on_message(client, userdata, msg, thresholds=None):
 
     except Exception as e:
         print(f"Diagnostic error: {e}")
+
+
+def log_mqtt_message(topic, payload_str, path=LOG_FILE):
+    """Append a received MQTT payload to the JSONL log file.
+
+    Each line is a JSON object with keys: `ts` (unix time), `iso` (UTC), `topic`, `payload`.
+    """
+    try:
+        timestamp = time.time()
+        iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(timestamp))
+        try:
+            payload_obj = json.loads(payload_str)
+        except Exception:
+            payload_obj = {"raw": payload_str}
+
+        entry = {"ts": timestamp, "iso": iso, "topic": topic, "payload": payload_obj}
+        with open(path, "a", encoding="utf-8") as handle:
+            handle.write(json.dumps(entry) + "\n")
+    except Exception:
+        # Best-effort logging; never raise from the message handler
+        pass
+
+
+def read_recent_messages(n=10, path=LOG_FILE):
+    """Return the last `n` logged MQTT messages as Python objects.
+
+    Returns an empty list if the log file doesn't exist or can't be read.
+    """
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            lines = handle.readlines()
+        lines = [l.strip() for l in lines if l.strip()]
+        recent = lines[-n:]
+        return [json.loads(l) for l in recent]
+    except Exception:
+        return []
 
 
 def connect_to_broker(client):
