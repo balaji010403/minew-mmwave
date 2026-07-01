@@ -42,9 +42,11 @@ FALL_CONFIRM_FRAMES = 2
 # Human-body height band used to keep the detector focused on a single person target.
 MIN_PERSON_Z = 1.0
 MAX_PERSON_Z = 3.5
+HISTORY_WINDOW_SECONDS = 10.0
+SMOOTHING_WINDOW_SAMPLES = 5
 
 # Memory dictionary to track the selected target across frames
-# Structure: {"z": last_z, "posture": posture, "fall_counter": count}
+# Structure: {"current_target_id": id, "history": [...], "posture": posture, "fall_counter": count, "transition": transition}
 state_history = {}
 
 
@@ -106,6 +108,51 @@ def parse_coord_string(coord_str):
     return {"x": x, "y": y, "z": z}
 
 
+def select_tracked_target(parsed_targets):
+    current_id = state_history.get("current_target_id")
+    if current_id is not None:
+        for target in parsed_targets:
+            if target["id"] == current_id:
+                return target
+    return max(parsed_targets, key=lambda item: item["z"])
+
+
+def append_target_history(target, timestamp=None):
+    if timestamp is None:
+        timestamp = time.time()
+
+    history = state_history.get("history", [])
+    history.append({
+        "ts": timestamp,
+        "id": target["id"],
+        "x": target["x"],
+        "y": target["y"],
+        "z": target["z"],
+    })
+    cutoff = timestamp - HISTORY_WINDOW_SECONDS
+    history = [item for item in history if item["ts"] >= cutoff]
+    state_history["history"] = history
+    return history
+
+
+def smooth_target_coords(history, window=SMOOTHING_WINDOW_SAMPLES):
+    if not history:
+        return None
+    relevant = history[-window:]
+    count = len(relevant)
+    return {
+        "x": sum(item["x"] for item in relevant) / count,
+        "y": sum(item["y"] for item in relevant) / count,
+        "z": sum(item["z"] for item in relevant) / count,
+    }
+
+
+def detect_transition(previous_posture, current_posture):
+    if not previous_posture or previous_posture == current_posture:
+        return None
+    return f"{previous_posture} -> {current_posture}"
+
+
 def extract_primary_target(payload):
     """Select the most relevant single target for the first-person detector."""
     radar_block = payload.get("radar", {})
@@ -126,15 +173,13 @@ def extract_primary_target(payload):
     if not parsed_targets:
         return None
 
-    # Keep only points that are plausible for a human target in the scene.
     human_targets = [
         target for target in parsed_targets if MIN_PERSON_Z <= target.get("z", 0.0) <= MAX_PERSON_Z
     ]
     if human_targets:
         parsed_targets = human_targets
 
-    # Choose the target with the highest z-value from the filtered set.
-    return max(parsed_targets, key=lambda item: item["z"])
+    return select_tracked_target(parsed_targets)
 
 
 def collect_samples_for_posture(posture_name, duration=4.0):
@@ -189,29 +234,39 @@ def detect_fall(previous_target, current_target):
 
 def update_state(current_target, thresholds=None):
     """Track the current target state and return posture/fall report."""
-    global state_history
-
     if current_target is None:
         return None
 
-    posture = classify_posture(current_target["z"], thresholds=thresholds)
+    state_history["current_target_id"] = current_target["id"]
+    history = append_target_history(current_target)
+    smoothed_target = smooth_target_coords(history)
+
+    posture = classify_posture(smoothed_target["z"], thresholds=thresholds)
     previous = state_history.get("current")
+    previous_posture = state_history.get("posture")
+
+    transition = detect_transition(previous_posture, posture)
+    state_history["transition"] = transition
 
     fall_detected = False
-    if previous is not None and detect_fall(previous, current_target):
+    if previous is not None and detect_fall(previous, smoothed_target):
         fall_detected = True
         state_history["fall_counter"] = state_history.get("fall_counter", 0) + 1
     else:
         state_history["fall_counter"] = 0
 
-    state_history["current"] = current_target
+    state_history["current"] = smoothed_target
     state_history["posture"] = posture
     state_history["fall_detected"] = fall_detected
 
     return {
         "posture": posture,
-        "z": current_target["z"],
+        "z": smoothed_target["z"],
+        "x": smoothed_target["x"],
+        "y": smoothed_target["y"],
         "fall_detected": fall_detected,
+        "transition": transition,
+        "history_seconds": len(history) and round(history[-1]["ts"] - history[0]["ts"], 2) or 0,
     }
 
 
