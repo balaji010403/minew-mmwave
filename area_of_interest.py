@@ -6,16 +6,16 @@ All coordinates are relative to the sensor's projection on the floor:
   Y-axis  →  room length  (front / back)
   Z-axis  →  height above floor  (used by posture / fall logic)
 
-Physical room dimensions (set these to match your deployment):
-  Room length : 2.10 m   → Y spans  -1.05 m  to  +1.05 m
-  Room width  : 1.80 m   → X spans  -0.90 m  to  +0.90 m
+AOI Configuration:
+  • Dynamically loaded from aoi_calibration.json if present (auto-discovered)
+  • Falls back to defaults if calibration unavailable
+  • Defaults: Room 1.80 m × 2.10 m, sensor at 2.10 m
 
-Sensor installation height:
-  2.10 m above the floor  (used as a sanity-check upper bound on Z)
-
-Maximum number of people tracked simultaneously: 4
+Maximum number of people tracked simultaneously: 10 (expandable)
 """
 
+import json
+import os
 from dataclasses import dataclass
 from typing import Optional
 
@@ -31,7 +31,7 @@ class AOI:
     y_min: float = -1.05   # metres  (half of 2.10 m length)
     y_max: float =  1.05
     sensor_height: float = 2.10   # metres above floor
-    max_targets: int = 4          # discard frames reporting more than this
+    max_targets: int = 10         # discard frames reporting more than this
 
     def contains(self, x: float, y: float) -> bool:
         """Return True when (x, y) falls inside the rectangle."""
@@ -55,6 +55,28 @@ class AOI:
             f"max_targets={self.max_targets}"
         )
 
+    @classmethod
+    def from_calibration(cls, cal_file: str = "aoi_calibration.json") -> "AOI":
+        """Load AOI from calibration file if available, else use defaults."""
+        if os.path.exists(cal_file):
+            try:
+                with open(cal_file, "r", encoding="utf-8") as f:
+                    cal = json.load(f)
+                aoi = cls(
+                    x_min=float(cal.get("x_min", -0.90)),
+                    x_max=float(cal.get("x_max", 0.90)),
+                    y_min=float(cal.get("y_min", -1.05)),
+                    y_max=float(cal.get("y_max", 1.05)),
+                    sensor_height=float(cal.get("sensor_height", 2.10)),
+                    max_targets=int(cal.get("max_targets", 10)),
+                )
+                print(f"[AOI] Loaded calibration from {cal_file}")
+                return aoi
+            except Exception as e:
+                print(f"[AOI] Failed to load calibration ({e}), using defaults")
+        return cls()
+
 
 # Singleton used by all modules — import this directly.
-AOI_CONFIG = AOI()
+# Loaded from calibration file if available, otherwise uses defaults.
+AOI_CONFIG = AOI.from_calibration()

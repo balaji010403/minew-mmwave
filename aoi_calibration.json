@@ -1,0 +1,12 @@
+{
+  "x_min": -2.5,
+  "x_max": 2.5,
+  "y_min": -2.6,
+  "y_max": 2.6,
+  "sensor_height": 2.25,
+  "validation": {
+    "valid": true,
+    "warnings": []
+  },
+  "samples_used": 5794
+}
