@@ -1,10 +1,10 @@
 {
-  "session_start": "2026-07-04T15:38:54.218861",
-  "session_duration_minutes": 3.9776244999999997,
-  "total_frames": 238,
-  "avg_detected_per_frame": 9.936974789915967,
+  "session_start": "2026-07-04T17:57:36.152982",
+  "session_duration_minutes": 2.28516075,
+  "total_frames": 138,
+  "avg_detected_per_frame": 7.971014492753623,
   "avg_moving_per_frame": 0.0,
-  "max_simultaneous_targets": 10,
+  "max_simultaneous_targets": 9,
   "total_fall_alerts": 0,
   "false_alarm_rate": 0.0,
   "detection_sensitivity": 0.0
